@@ -39,9 +39,11 @@
         import ./checks {
           pkgs = pkgsFor system;
           nixfontModule = self.nixosModules.nixfont;
+          nixosModule = self.nixosModules.default;
+          archModule = self.systemManagerModules.default;
         }
       );
 
-      formatter = forAllSystems (system: (pkgsFor system).nixfmt-rfc-style);
+      formatter = forAllSystems (system: (pkgsFor system).nixfmt);
     };
 }

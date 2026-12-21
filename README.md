@@ -126,17 +126,20 @@ read-only options; the host's own reconciler consumes them. It also adds
 | `systemManagerModules.nixfont`, `systemManagerModules.default` | Arch / system-manager backend (`modules/arch.nix`). |
 | `lib.catalogue` | The catalogue from `lib/fonts.nix` (`ui`, `mono`, `document`, `coverage`). |
 | `checks.<system>` | Eval-time checks from `checks/default.nix` for `x86_64-linux` and `aarch64-linux`. |
-| `formatter.<system>` | `nixfmt-rfc-style`. |
+| `formatter.<system>` | `nixfmt`. |
 
 The flake's only input is `nixpkgs` (`nixos-unstable`), used to evaluate `checks` and
 `formatter`; the modules themselves take `pkgs` from the consumer.
 
 ## Checks and tests
 
-`checks.<system>` evaluates `modules/nixfont.nix` with `lib.evalModules` and inspects the rendered
-`config.nixfont` values. The checks are assertions in `checks/default.nix`; a failure throws during
-evaluation. If all pass, the output `checks.<system>.eval-checks` is a derivation whose
-`passedCount` forces every assertion. The checks are:
+`checks.<system>` evaluates `modules/nixfont.nix` (policy), `modules/nixos.nix` (NixOS backend)
+and `modules/arch.nix` (Arch backend) with `lib.evalModules` — the backends against minimal stub
+modules declaring the `fonts.*`/`warnings` and `environment.etc`/`warnings` surfaces they write to
+— and inspects the rendered config. The checks are assertions in `checks/default.nix`; a failure
+throws during evaluation. If all pass, the output `checks.<system>.eval-checks` is a derivation
+whose `passedCount` forces every assertion and which also verifies the generated NixOS
+`50-nixfont.conf` file's contents. The checks are:
 
 | Check | Verifies |
 |---|---|
@@ -149,6 +152,18 @@ evaluation. If all pass, the output `checks.<system>.eval-checks` is a derivatio
 | `typewolf-not-selected/adobe-source-serif-present` | `adobe-source-serif-fonts` is present when `typewolf` is not selected. |
 | `archProvidedElsewhere/manual-escape-hatch-still-suppresses` | A name listed in `archProvidedElsewhere` is removed from `archPackages`. |
 | `archProvidedElsewhere/baseline-without-override-keeps-it` | The same name is present without that override. |
+| `fontconfig/emits-prefer-aliases` | Non-null `defaults.sans`/`serif`/`monospace` each emit a `<prefer>` alias for the generic family. |
+| `fontconfig/emits-emoji-accept-fallbacks` | A non-null `defaults.emoji` emits an `<accept>` fallback under sans-serif, serif and monospace. |
+| `fontconfig/null-defaults-emit-no-alias` | Null defaults emit a `<fontconfig>` fragment with no `<alias>`. |
+| `unmatchedDefaults/matched-defaults-produce-no-warning` | Defaults backed by a selected entry's known families produce no `unmatchedDefaults` entry. |
+| `unmatchedDefaults/unselected-family-warns` | A default naming a family nothing selected provides appears in `unmatchedDefaults`. |
+| `unavailableOnNixos/reports-null-nixpkgs-entries` | A selected entry with a null nixpkgs mapping is reported in `unavailableOnNixos`; a mapped entry is not. |
+| `nixos/installs-nixpkgs-packages-including-aur-on-arch` | The NixOS backend populates `fonts.packages` from nixpkgs attributes, including a font flagged `aur` on Arch. |
+| `nixos/contributes-fontconfig-conf-package` | The NixOS backend contributes exactly one `fonts.fontconfig.confPackages` entry; the `eval-checks` derivation verifies its `50-nixfont.conf`. |
+| `nixos/warns-on-unavailable-and-unmatched` | The NixOS backend surfaces both unavailable-on-NixOS and unmatched-default warnings in `config.warnings`. |
+| `nixos/skips-and-warns-on-stale-nixpkgs-mapping` | A nixpkgs attribute that throws on evaluation is skipped with a stale-mapping warning instead of failing evaluation. |
+| `arch/writes-fontconfig-fragment` | The Arch backend writes `config.nixfont.fontconfig` verbatim to `environment.etc."fonts/conf.d/50-nixfont.conf"`. |
+| `arch/surfaces-unmatched-defaults-in-warnings` | The Arch backend surfaces unmatched defaults in `config.warnings`. |
 
 The name-resolution check imports `experiments/validate-nixpkgs-names.nix`, which loads the
 catalogue, filters entries with a non-null `nixpkgs` path, and reports the paths that do not
@@ -156,7 +171,8 @@ resolve. That file can also be evaluated on its own with
 `nix-instantiate --eval --strict experiments/validate-nixpkgs-names.nix -A missing`.
 
 Run the suite with `nix flake check`. The checks are evaluation-only and build no VM; the
-`eval-checks` derivation is a trivial `runCommand` that records the number of passed assertions.
+`eval-checks` derivation is a `runCommand` that records the number of passed assertions and
+checks the generated NixOS fontconfig fragment file.
 
 CI selects checks through `.ci/ccid.toml`. The `verify` job runs `native` and `list` on push to
 `main`, on pull requests and on manual dispatch, using `.ci/run-cached.sh`. The `heavy` job runs

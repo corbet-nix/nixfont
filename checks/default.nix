@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # checks/default.nix
 #
-# EVAL-TIME checks for the nixfont module. No build, no VM: every check evaluates
-# `lib.evalModules` over `modules/nixfont.nix` alone -- that file reads nothing outside its own
-# `nixfont.*` options, so unlike nixarch/nixram's suites this needs no stub of a surrounding
-# system-manager/NixOS surface -- and then inspects what it RENDERS into `config.nixfont`. These
-# check the module's OUTPUT VALUES, never whether pacman itself actually converges on a real box.
-{ pkgs, nixfontModule }:
+# EVAL-TIME checks for the nixfont policy module and both backends. No VM: checks evaluate
+# `lib.evalModules` over the policy module alone, over the NixOS backend with a minimal stub
+# declaring the `fonts.*`/`warnings` surface it writes to, and over the Arch backend with a stub
+# declaring `environment.etc`/`warnings` -- then inspect the rendered config. These check OUTPUT
+# VALUES, never whether pacman itself actually converges on a real box. The NixOS fontconfig
+# fragment file is additionally verified inside the `eval-checks` derivation below.
+{
+  pkgs,
+  nixfontModule,
+  nixosModule,
+  archModule,
+}:
 let
   lib = pkgs.lib;
 
@@ -61,8 +67,135 @@ let
   # Imported in place -- its `../lib/fonts.nix` reference keeps working, no logic changes.
   namesValidation = import ../experiments/validate-nixpkgs-names.nix {
     nixpkgs = pkgs.path;
-    system = pkgs.system;
+    system = pkgs.stdenv.hostPlatform.system;
   };
+
+  ## ---- policy fixtures (modules/nixfont.nix) ----
+  contains = needle: haystack: lib.hasInfix needle haystack;
+  anyContains = needle: list: lib.any (s: contains needle s) list;
+
+  cfgDefaults = evalNixfont {
+    nixfont.defaults.sans = "Inter";
+    nixfont.defaults.serif = "Source Serif 4";
+    nixfont.defaults.monospace = "JetBrainsMono Nerd Font";
+  };
+
+  cfgEmoji = evalNixfont { nixfont.defaults.emoji = "Noto Color Emoji"; };
+
+  cfgNullDefaults = evalNixfont { };
+
+  cfgMatched = evalNixfont {
+    nixfont.ui = [ "inter" ];
+    nixfont.document = [ "source-serif" ];
+    nixfont.mono = [ "jetbrains-mono-nerd" ];
+    nixfont.coverage = [ "noto-emoji" ];
+    nixfont.defaults.sans = "Inter";
+    nixfont.defaults.serif = "Source Serif 4";
+    nixfont.defaults.monospace = "JetBrainsMono Nerd Font";
+    nixfont.defaults.emoji = "Noto Color Emoji";
+  };
+
+  cfgUnmatched = evalNixfont {
+    nixfont.ui = [ "inter" ];
+    nixfont.defaults.monospace = "Hack";
+  };
+
+  cfgUnavailable = evalNixfont {
+    nixfont.ui = [
+      "inter"
+      "typewolf"
+    ];
+  };
+
+  ## ---- NixOS backend fixtures (modules/nixos.nix) over a stub surface ----
+  nixosStub = { lib, ... }: {
+    options.fonts.packages = lib.mkOption {
+      type = lib.types.listOf lib.types.anything;
+      default = [ ];
+    };
+    options.fonts.fontconfig.confPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+    };
+    options.warnings = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
+  };
+
+  # NB: `lib` and `pkgs` in these stub modules must be the module-system's own
+  # (evalModules passes them); the outer `lib` here is only `pkgs.lib` for the
+  # assertion helpers. They coincide in content but must not be conflated above.
+  evalNixos =
+    extraConfig: extraPkgs:
+    (lib.evalModules {
+      specialArgs = {
+        pkgs = extraPkgs;
+      };
+      modules = [
+        nixosStub
+        nixosModule
+        extraConfig
+      ];
+    }).config;
+
+  cfgNixosInstall = evalNixos {
+    nixfont.ui = [
+      "inter"
+      "geist"
+    ];
+  } pkgs;
+
+  cfgNixosConf = evalNixos {
+    nixfont.ui = [ "inter" ];
+    nixfont.defaults.sans = "Inter";
+  } pkgs;
+
+  cfgNixosWarnings = evalNixos {
+    nixfont.ui = [ "typewolf" ];
+    nixfont.defaults.sans = "Missing Font";
+  } pkgs;
+
+  cfgNixosStale = evalNixos {
+    nixfont.ui = [ "inter" ];
+    nixfont.document = [ "dejavu" ];
+  } (pkgs // { inter = throw "simulated nixpkgs rename"; });
+
+  ## ---- Arch backend fixtures (modules/arch.nix) over a stub surface ----
+  archStub = { lib, ... }: {
+    options.environment.etc = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options.text = lib.mkOption {
+            type = lib.types.str;
+            default = "";
+          };
+        }
+      );
+      default = { };
+    };
+    options.warnings = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
+  };
+
+  evalArch =
+    extraConfig:
+    (lib.evalModules {
+      modules = [
+        archStub
+        archModule
+        extraConfig
+      ];
+    }).config;
+
+  cfgArchFragment = evalArch {
+    nixfont.ui = [ "inter" ];
+    nixfont.defaults.sans = "Inter";
+  };
+
+  cfgArchUnmatched = evalArch { nixfont.defaults.monospace = "Hack"; };
 
   results = [
     (check "nixpkgs-names/every-non-null-catalogue-attribute-resolves" (namesValidation.missing == [ ])
@@ -113,6 +246,89 @@ let
       (lib.elem "adobe-source-serif-fonts" cfgManualEscapeBaseline.nixfont.archPackages)
       "archPackages: ${builtins.toJSON cfgManualEscapeBaseline.nixfont.archPackages}"
     )
+
+    # ---- policy: fontconfig emission, unmatched defaults, unavailable on NixOS ----
+    (check "fontconfig/emits-prefer-aliases" (
+      contains "<family>sans-serif</family>" cfgDefaults.nixfont.fontconfig
+      && contains "<prefer><family>Inter</family></prefer>" cfgDefaults.nixfont.fontconfig
+      && contains "<family>serif</family>" cfgDefaults.nixfont.fontconfig
+      && contains "<prefer><family>Source Serif 4</family></prefer>" cfgDefaults.nixfont.fontconfig
+      && contains "<family>monospace</family>" cfgDefaults.nixfont.fontconfig
+      && contains "<prefer><family>JetBrainsMono Nerd Font</family></prefer>" cfgDefaults.nixfont.fontconfig
+    ) "fontconfig: ${cfgDefaults.nixfont.fontconfig}")
+
+    (check "fontconfig/emits-emoji-accept-fallbacks" (
+      builtins.length (
+        lib.splitString "<accept><family>Noto Color Emoji</family></accept>" cfgEmoji.nixfont.fontconfig
+      ) == 4
+    ) "fontconfig: ${cfgEmoji.nixfont.fontconfig}")
+
+    (check "fontconfig/null-defaults-emit-no-alias" (
+      contains "<fontconfig>" cfgNullDefaults.nixfont.fontconfig
+      && !(contains "<alias>" cfgNullDefaults.nixfont.fontconfig)
+    ) "fontconfig: ${cfgNullDefaults.nixfont.fontconfig}")
+
+    (check "unmatchedDefaults/matched-defaults-produce-no-warning" (
+      cfgMatched.nixfont.unmatchedDefaults == [ ]
+    ) "unmatchedDefaults: ${builtins.toJSON cfgMatched.nixfont.unmatchedDefaults}")
+
+    (check "unmatchedDefaults/unselected-family-warns" (
+      cfgUnmatched.nixfont.unmatchedDefaults != [ ]
+      && anyContains "Hack" cfgUnmatched.nixfont.unmatchedDefaults
+    ) "unmatchedDefaults: ${builtins.toJSON cfgUnmatched.nixfont.unmatchedDefaults}")
+
+    (check "unavailableOnNixos/reports-null-nixpkgs-entries" (
+      lib.elem "ttf-google-fonts-typewolf" cfgUnavailable.nixfont.unavailableOnNixos
+      && !(lib.elem "inter-font" cfgUnavailable.nixfont.unavailableOnNixos)
+    ) "unavailableOnNixos: ${builtins.toJSON cfgUnavailable.nixfont.unavailableOnNixos}")
+
+    # ---- NixOS backend: packages, conf package, warnings, stale mappings ----
+    (check "nixos/installs-nixpkgs-packages-including-aur-on-arch"
+      (
+        lib.elem pkgs.inter.outPath (map (p: p.outPath) cfgNixosInstall.fonts.packages)
+        && lib.elem pkgs.geist-font.outPath (map (p: p.outPath) cfgNixosInstall.fonts.packages)
+      )
+      "fonts.packages: ${
+        builtins.toJSON (map (p: p.name or (toString p.outPath)) cfgNixosInstall.fonts.packages)
+      }"
+    )
+
+    (check "nixos/contributes-fontconfig-conf-package" (
+      builtins.length cfgNixosConf.fonts.fontconfig.confPackages == 1
+    ) "confPackages length: ${toString (builtins.length cfgNixosConf.fonts.fontconfig.confPackages)}")
+
+    (check "nixos/warns-on-unavailable-and-unmatched" (
+      anyContains "ttf-google-fonts-typewolf" cfgNixosWarnings.warnings
+      && anyContains "Missing Font" cfgNixosWarnings.warnings
+    ) "warnings: ${builtins.toJSON cfgNixosWarnings.warnings}")
+
+    (check "nixos/skips-and-warns-on-stale-nixpkgs-mapping"
+      (
+        builtins.length cfgNixosStale.fonts.packages == 1
+        && (builtins.head cfgNixosStale.fonts.packages).outPath == pkgs.dejavu_fonts.outPath
+        && anyContains "inter" cfgNixosStale.warnings
+        && anyContains "stale" cfgNixosStale.warnings
+      )
+      "fonts.packages: ${
+        builtins.toJSON (map (p: p.name or (toString p.outPath)) cfgNixosStale.fonts.packages)
+      }; warnings: ${builtins.toJSON cfgNixosStale.warnings}"
+    )
+
+    # ---- Arch backend: fragment wiring, unmatched defaults in warnings ----
+    (check "arch/writes-fontconfig-fragment"
+      (
+        cfgArchFragment.environment.etc."fonts/conf.d/50-nixfont.conf".text
+        == cfgArchFragment.nixfont.fontconfig
+        &&
+          contains "<prefer><family>Inter</family></prefer>"
+            cfgArchFragment.environment.etc."fonts/conf.d/50-nixfont.conf".text
+      )
+      "environment.etc fragment: ${cfgArchFragment.environment.etc."fonts/conf.d/50-nixfont.conf".text}"
+    )
+
+    (check "arch/surfaces-unmatched-defaults-in-warnings" (anyContains "Hack" cfgArchUnmatched.warnings)
+      "warnings: ${builtins.toJSON cfgArchUnmatched.warnings}"
+    )
   ];
 
   failed = builtins.filter (r: !r.ok) results;
@@ -132,8 +348,14 @@ else
     # checks/default.nix for the incident this pattern guards against: a suite written, committed,
     # and never actually reachable from any flake output.
     eval-checks =
-      pkgs.runCommand "nixfont-eval-checks" { passedCount = toString (builtins.length results); }
+      pkgs.runCommand "nixfont-eval-checks"
+        {
+          passedCount = toString (builtins.length results);
+          nixosConfPkg = builtins.head cfgNixosConf.fonts.fontconfig.confPackages;
+        }
         ''
+          test -f "$nixosConfPkg/etc/fonts/conf.d/50-nixfont.conf"
+          grep -F -- '<prefer><family>Inter</family></prefer>' "$nixosConfPkg/etc/fonts/conf.d/50-nixfont.conf" >/dev/null
           echo "all $passedCount nixfont eval checks passed"
           touch $out
         '';
