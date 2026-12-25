@@ -73,7 +73,7 @@ entry's `providesInstead` list; the corresponding entries remain in `selected`.
 ```nix
 # flake.nix (consumer side)
 {
-  inputs.nixfont.url = "git+https://git.corbet.ch/corbet-nix/nixfont-corbet-ch?allRefs=1";
+  inputs.nixfont.url = "git+https://git.corbet.ch/corbet-nix/nixfont?allRefs=1";
 
   outputs = { self, nixpkgs, nixfont, ... }: {
     nixosConfigurations.host-a = nixpkgs.lib.nixosSystem {
