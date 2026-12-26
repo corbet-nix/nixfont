@@ -15,7 +15,7 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      pkgsFor = system: import nixpkgs { inherit system; };
+      pkgsFor = system: nixpkgs.legacyPackages.${system};
     in
     {
       # Platform-neutral policy: selections, the resolved lists, and the fontconfig fragment.
